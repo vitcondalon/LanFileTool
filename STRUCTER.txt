@@ -1,0 +1,205 @@
+# PLAN: Hệ thống Quản lý File Phòng Máy qua LAN/Wi-Fi
+
+## 1. Tổng quan dự án
+
+Xây dựng hệ thống gồm 2 thành phần, giao tiếp qua **TCP Socket 2 chiều**:
+
+- **Server** (`server.py` → build thành `.exe`): chạy trên laptop giáo viên/quản lý.
+- **Client** (`client.py` → build thành `.exe`): chạy trên các máy trong phòng.
+
+Mục tiêu Version 1.0: Server và 1 Client có thể gửi/nhận file Excel qua lại lẫn nhau qua Wi-Fi Hotspot.
+Thiết kế phải mở rộng được cho nhiều Client ở version sau (không viết lại từ đầu).
+
+---
+
+## 2. Ngôn ngữ & thư viện
+
+- **Ngôn ngữ:** Python 3.10+
+- **Thư viện chính:**
+  - `socket` — giao tiếp mạng
+  - `threading` — xử lý đa client/đa luồng
+  - `struct` — encode/decode số nguyên (fixed-length header)
+  - `tkinter` hoặc `PyQt5` — GUI (đề xuất `tkinter` cho nhẹ, dễ build .exe)
+  - `pyinstaller` — build .exe
+  - `os`, `pathlib` — quản lý file/thư mục
+
+---
+
+## 3. Thiết kế Protocol (Packet Format)
+
+### 3.1 Cấu trúc Packet
+
+```
+┌──────────────┬──────────────┬───────────────┬───────────────┬─────────────┐
+│ Command (10) │ NameLen (4)  │ FileName (N)  │ FileSize (8)  │ Data (...)  │
+└──────────────┴──────────────┴───────────────┴───────────────┴─────────────┘
+```
+
+| Field    | Size          | Encode                          | Ghi chú                          |
+|----------|---------------|----------------------------------|-----------------------------------|
+| Command  | 10 bytes      | UTF-8, pad bằng space, `.strip()` khi đọc | `"UPLOAD    "`, `"DOWNLOAD  "`, `"PING      "` |
+| NameLen  | 4 bytes       | `struct.pack('>I', n)` (big-endian unsigned int) | độ dài tên file tính theo byte    |
+| FileName | NameLen bytes | UTF-8                            | ví dụ `DeThi.xlsx`                |
+| FileSize | 8 bytes       | `struct.pack('>Q', n)` (unsigned long long) | hỗ trợ file lớn                   |
+| Data     | FileSize bytes| binary                           | nội dung file thực tế              |
+
+### 3.2 Danh sách Command (v1.0 và dự kiến mở rộng)
+
+| Command    | Version | Ý nghĩa                                      |
+|------------|---------|-----------------------------------------------|
+| `UPLOAD`   | 1.0     | Client gửi file lên Server                     |
+| `DOWNLOAD` | 1.0     | Server gửi file xuống Client                   |
+| `PING`     | 1.1+    | Kiểm tra kết nối còn sống không                |
+| `LIST`     | 1.2+    | Yêu cầu danh sách file trên máy kia             |
+| `DELETE`   | 1.2+    | Yêu cầu xóa file                               |
+| `MESSAGE`  | 1.2+    | Gửi tin nhắn text ngắn (không kèm file)         |
+
+> Thiết kế `handle_packet()` dùng `if/elif` hoặc `dict` dispatch theo Command, để sau này thêm Command mới chỉ cần thêm 1 nhánh xử lý, không đụng vào phần đọc/ghi socket.
+
+### 3.3 Hàm đọc/ghi chuẩn (dùng chung Server & Client)
+
+```python
+import struct
+
+def recv_exact(sock, size):
+    buf = b""
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise ConnectionError("Mất kết nối khi đang nhận dữ liệu")
+        buf += chunk
+    return buf
+
+def send_packet(sock, command, filename, data):
+    cmd_bytes = command.ljust(10)[:10].encode('utf-8')
+    name_bytes = filename.encode('utf-8')
+    name_len = struct.pack('>I', len(name_bytes))
+    file_size = struct.pack('>Q', len(data))
+    sock.sendall(cmd_bytes + name_len + name_bytes + file_size + data)
+
+def recv_packet(sock):
+    command = recv_exact(sock, 10).decode('utf-8').strip()
+    name_len = struct.unpack('>I', recv_exact(sock, 4))[0]
+    filename = recv_exact(sock, name_len).decode('utf-8')
+    file_size = struct.unpack('>Q', recv_exact(sock, 8))[0]
+    data = recv_exact(sock, file_size)
+    return command, filename, data
+```
+
+Đây là 4 hàm lõi — **mọi giao tiếp trong toàn bộ hệ thống đều đi qua 4 hàm này**. Cline chỉ cần viết đúng 1 lần, dùng lại ở cả Server và Client.
+
+---
+
+## 4. Kiến trúc thư mục dự án
+
+```
+LanFileTool/
+├── protocol.py          # 4 hàm send_packet/recv_packet/recv_exact + hằng số Command
+├── server.py            # logic Server (socket + xử lý client)
+├── client.py            # logic Client (socket + upload/download)
+├── server_gui.py         # GUI cho Server (tkinter)
+├── client_gui.py         # GUI cho Client (tkinter)
+├── received_files/       # nơi Server lưu file nhận được
+├── downloaded_files/      # nơi Client lưu file tải về
+├── requirements.txt
+└── README.md
+```
+
+> Tách `protocol.py` riêng ngay từ đầu — đây là phần dùng chung, tránh copy-paste code giữa server/client.
+
+---
+
+## 5. Thiết kế đa client (chuẩn bị cho tương lai, code từ B1)
+
+```python
+# server.py
+clients = {}              # { client_id: {"socket": sock, "addr": addr, "name": "PC203"} }
+clients_lock = threading.Lock()
+
+def handle_client(sock, addr):
+    client_id = f"{addr[0]}:{addr[1]}"
+    with clients_lock:
+        clients[client_id] = {"socket": sock, "addr": addr}
+    try:
+        while True:
+            command, filename, data = recv_packet(sock)
+            # xử lý theo command...
+    except ConnectionError:
+        pass
+    finally:
+        with clients_lock:
+            clients.pop(client_id, None)
+        sock.close()
+```
+
+Mỗi client kết nối sẽ được `threading.Thread(target=handle_client, args=(sock, addr)).start()` — dù bản 1.0 chỉ test với 1 client, code đã sẵn sàng nhận nhiều client cùng lúc mà không cần sửa gì thêm.
+
+---
+
+## 6. Roadmap chi tiết theo từng bước
+
+### B1 — Socket cơ bản + Protocol
+- Viết `protocol.py` với 4 hàm chuẩn ở mục 3.3.
+- Server: `socket.bind()`, `listen()`, `accept()` → in ra khi có client kết nối.
+- Client: `socket.connect()` → kết nối thành công đến Server.
+- Test: chạy 2 script, xác nhận kết nối được, chưa cần gửi file.
+
+### B2 — Client Upload
+- Client đọc file Excel từ đường dẫn, gọi `send_packet(sock, "UPLOAD", filename, data)`.
+- Server nhận qua `recv_packet()`, lưu file vào `received_files/`.
+- Test: upload 1 file `.xlsx` từ Client, kiểm tra file xuất hiện đúng trên Server, mở được, không hỏng.
+
+### B3 — Server Download (gửi ngược)
+- Server đọc file, gọi `send_packet(sock, "DOWNLOAD", filename, data)`.
+- Client nhận, lưu vào `downloaded_files/`.
+- Test: Server gửi `DeThi.xlsx` xuống Client, mở file kiểm tra không lỗi.
+
+### B4 — GUI
+- **Server GUI:** nút "Start Server", ô nhập port, danh sách client đang kết nối, nút "Chọn file để gửi" + "Send", log hoạt động.
+- **Client GUI:** ô nhập IP Server + port, nút "Connect", nút "Chọn file Upload" + "Send", log hoạt động, thông báo khi nhận được file mới.
+- Ưu tiên `tkinter` để build .exe nhẹ, không cần cài thêm runtime nặng.
+
+### B5 — Build .exe
+- Dùng `pyinstaller --onefile --windowed server_gui.py`
+- Dùng `pyinstaller --onefile --windowed client_gui.py`
+- Lưu ý: build xong nên test trên máy sạch (chưa cài Python) để chắc chắn không thiếu DLL.
+- Có thể bị Windows Defender/antivirus cảnh báo do là file .exe lạ tự build — cần note trước cho người dùng máy phòng.
+
+### B6 — Test toàn diện
+- Test với file Excel dung lượng nhỏ, vừa, lớn (>50MB) để kiểm tra `recv_exact` hoạt động đúng.
+- Test ngắt kết nối giữa chừng (tắt Wi-Fi, đóng Client đột ngột) → Server phải xử lý `ConnectionError` gọn gàng, không crash.
+- Test gửi 2 file liên tiếp nhanh (đảm bảo không bị lẫn dữ liệu giữa 2 packet).
+
+### B7 — Thêm nhiều Client
+- Server GUI: hiển thị danh sách client dạng list (PC201, PC202...), cho phép chọn 1 client cụ thể để gửi file.
+- Đặt tên client: Client gửi kèm `hostname` khi connect lần đầu (dùng command `MESSAGE` hoặc thêm field riêng).
+- Test với 2-3 Client cùng kết nối, gửi file đến từng client riêng biệt, không ảnh hưởng nhau.
+
+### B8 — Tự động hóa (mở rộng sau)
+- Auto-reconnect khi Client mất kết nối.
+- Tính năng `LIST` (server xem danh sách file trên client), `DELETE`.
+- Đóng gói cấu hình (IP, port mặc định) vào file `config.json` để không phải nhập tay mỗi lần.
+
+---
+
+## 7. Checklist bàn giao cho từng bước (để review khi Cline code xong)
+
+- [ ] B1: Server/Client connect được, in log đúng địa chỉ IP:port
+- [ ] B2: File upload từ Client → Server mở được, đúng nội dung, đúng tên
+- [ ] B3: File download từ Server → Client mở được, đúng nội dung, đúng tên
+- [ ] B4: GUI thao tác được bằng chuột, không cần sửa code
+- [ ] B5: File .exe chạy được trên máy không cài Python
+- [ ] B6: Không crash khi mất kết nối giữa chừng, file lớn vẫn nguyên vẹn
+- [ ] B7: Server phân biệt và gửi đúng file cho từng Client khi có nhiều Client
+- [ ] B8: (tùy chọn) các tính năng mở rộng
+
+---
+
+## 8. Prompt gợi ý để đưa cho Cline (từng bước)
+
+> Có thể copy nguyên đoạn dưới, đưa cho Cline từng B một, không nên đưa cả B1-B8 cùng lúc — dễ code sai/thiếu.
+
+**Ví dụ prompt cho B1:**
+> "Viết cho tôi 3 file Python: `protocol.py`, `server.py`, `client.py` theo đúng spec trong file PLAN.md phần 3 (Protocol) và phần 5 (đa client). Server dùng threading để mỗi client là 1 thread riêng, có `clients` dict + `clients_lock` để quản lý. Client kết nối tới Server qua IP + port nhập từ tham số. Ở bước này chỉ cần kết nối thành công và in log ra console, chưa cần upload/download file."
+
+Từ B2 trở đi làm tương tự, luôn dẫn chiếu đúng phần trong PLAN.md để Cline code bám sát spec, không tự sáng tạo lệch protocol.

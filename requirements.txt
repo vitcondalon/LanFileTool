@@ -1,0 +1,6 @@
+# LanFileTool - Yêu cầu thư viện
+# Chỉ cần Python 3.10+ với các thư viện chuẩn
+# Không cần cài thêm gì ngoại trừ pyinstaller để build .exe
+
+# Để build .exe:
+# pip install pyinstaller

@@ -1,0 +1,17 @@
+{
+    "server": {
+        "host": "0.0.0.0",
+        "port": 9000,
+        "max_clients": 10
+    },
+    "client": {
+        "host": "127.0.0.1",
+        "port": 9000,
+        "auto_reconnect": false,
+        "reconnect_interval": 5
+    },
+    "paths": {
+        "received_files": "received_files",
+        "downloaded_files": "downloaded_files"
+    }
+}
